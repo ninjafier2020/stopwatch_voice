@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#121212">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<title>مؤقت صوتي ذكي</title>
+<style>
+body{font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background:#121212;color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box;text-align:center}
+.timer-display{font-size:min(6rem,18vw);font-weight:bold;font-family:monospace;background:#1e1e1e;padding:20px 40px;border-radius:15px;box-shadow:0 0 20px rgba(0,255,136,.2);color:#00ff88;margin-bottom:20px;transition:all .3s ease;direction:ltr}
+.timer-display.alarm{color:#ff3b3b;box-shadow:0 0 30px rgba(255,59,59,.6);animation:pulse .8s infinite}
+@keyframes pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.05)}}
+.row{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+button{background:#00ff88;color:#121212;border:none;padding:15px 30px;font-size:1.1rem;font-weight:bold;border-radius:30px;cursor:pointer;transition:background .3s}
+button:hover{background:#00cc6a}
+button:disabled{background:#555;color:#888;cursor:not-allowed}
+button.off{background:#ff3b3b;color:#fff}
+button.sec{background:#2a2a2a;color:#00ff88}
+#stopBtn{display:none;background:#ff3b3b;color:#fff}
+.status{margin-top:20px;font-size:1.2rem;color:#aaa}
+.transcript{margin-top:10px;font-size:1rem;color:#00ff88;min-height:24px}
+.instructions{margin-top:24px;background:#1e1e1e;padding:15px 25px;border-radius:10px;font-size:.95rem;color:#ccc;line-height:1.9}
+</style>
+</head>
+<body>
+<div class="timer-display" id="display">00:00</div>
+<div class="row">
+  <button id="micBtn">تفعيل الميكروفون</button>
+  <button id="stopBtn">إيقاف الجرس</button>
+  <button id="installBtn" class="sec" hidden>تثبيت التطبيق</button>
+</div>
+<div class="status" id="status">اضغط على الزر لبدء الاستماع للأوامر الصوتية</div>
+<div class="transcript" id="transcript"></div>
+<div class="instructions">
+  <strong>الأوامر الصوتية:</strong><br>
+  • لضبط الوقت: <em>"10 ثواني"</em> · <em>"دقيقتين"</em> · <em>"ربع ساعة"</em> · <em>"ساعة ونصف"</em> · <em>"خمسة وعشرين دقيقة"</em><br>
+  • للإلغاء أو إسكات الجرس: <strong>"توقف"</strong> أو <strong>"اسكت"</strong>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const display=$('display'), micBtn=$('micBtn'), stopBtn=$('stopBtn'), statusEl=$('status'), transcriptEl=$('transcript'), installBtn=$('installBtn');
+
+let endTime=0, tick=null, isRinging=false, audioCtx=null, alarmInterval=null;
+let wantListening=false, recognizing=false, wakeLock=null, restartTimer=null, restartDelay=300;
+let lastCmd={t:'',time:0};
+
+/* ---------- تطبيع النص العربي ---------- */
+const norm = s => s
+  .replace(/[\u064B-\u0652\u0640]/g,'')
+  .replace(/[أإآ]/g,'ا').replace(/ة/g,'ه').replace(/ى/g,'ي').replace(/[ئ]/g,'ي').replace(/ؤ/g,'و')
+  .replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d))
+  .toLowerCase();
+
+/* ---------- أوامر الإيقاف ---------- */
+const STOP_WORDS=new Set(['توقف','قف','وقف','ايقاف','اوقف','اسكت','كفايه','الغاء','الغي','ستوب','استوب','stop']);
+function isStop(text){
+  return norm(text).split(/\s+/).some(w=>{
+    w=w.replace(/[.,،؟?!]/g,'');
+    return STOP_WORDS.has(w)||w.startsWith('توقف')||w.startsWith('اوقف');
+  });
+}
+
+/* ---------- تحليل الوقت ---------- */
+const NUMS={واحد:1,واحده:1,اتنين:2,اثنين:2,اثنان:2,ثلاثه:3,ثلاث:3,تلاته:3,تلات:3,اربعه:4,اربع:4,خمسه:5,خمس:5,سته:6,ست:6,سبعه:7,سبع:7,ثمانيه:8,ثماني:8,ثمان:8,تمانيه:8,تمن:8,تسعه:9,تسع:9,عشره:10,عشر:10,احداشر:11,اتناشر:12,اثناشر:12,خمستاشر:15,خمسطاشر:15,عشرين:20,ثلاثين:30,تلاتين:30,اربعين:40,خمسين:50,ستين:60,ربع:0.25,نصف:0.5,نص:0.5};
+const numVal=w=>NUMS[w]??(w.startsWith('و')?NUMS[w.slice(1)]:undefined);
+function unitOf(w){
+  w=w.replace(/^و/,'');
+  if(/^ساع/.test(w))return 3600;
+  if(/^(دقيق|دقاي)/.test(w))return 60;
+  if(/^(ثان|ثوان)/.test(w))return 1;
+  return 0;
+}
+function parseTime(text){
+  const words=norm(text).split(/\s+/).filter(Boolean);
+  let total=0,cur=0,last=0,prevUnit=false,found=false;
+  for(const raw of words){
+    const w=raw.replace(/[.,،؟?!]/g,'');
+    const m=w.match(/^و?(\d+(?:\.\d+)?)$/);
+    if(m){cur+=parseFloat(m[1]);prevUnit=false;continue;}
+    const mult=unitOf(w);
+    if(mult){
+      let n=cur||1; if(/تين$/.test(w))n=2;
+      total+=n*mult; last=mult; cur=0; prevUnit=true; found=true; continue;
+    }
+    if(/^و?(نص|نصف)$/.test(w)&&prevUnit&&cur===0){total+=0.5*last;prevUnit=false;continue;}
+    const v=numVal(w);
+    if(v!==undefined){cur+=v;prevUnit=false;}
+  }
+  if(found&&cur>0&&cur<1)total+=cur*last;      // "ساعة وربع"
+  if(!found&&cur>0)total=cur;                  // بدون وحدة = ثواني
+  total=Math.round(total);
+  return total>0&&total<=86400?total:0;
+}
+
+/* ---------- المؤقت ---------- */
+const pad=n=>String(n).padStart(2,'0');
+function render(sec){
+  const h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),s=sec%60;
+  display.textContent=h>0?`${pad(h)}:${pad(m)}:${pad(s)}`:`${pad(m)}:${pad(s)}`;
+}
+const isActive=()=>endTime>0||isRinging;
+
+function startTimer(sec){
+  stopAll();
+  endTime=Date.now()+sec*1000;
+  statusEl.textContent='المؤقت يعمل...';
+  update();
+  tick=setInterval(update,250);
+}
+function update(){
+  const rem=Math.ceil((endTime-Date.now())/1000);
+  if(rem<=0){clearInterval(tick);endTime=0;render(0);triggerAlarm();}
+  else render(rem);
+}
+
+/* ---------- الجرس ---------- */
+function ensureAudio(){
+  try{
+    if(!audioCtx)audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+    if(audioCtx.state==='suspended')audioCtx.resume();
+  }catch(e){}
+}
+function beep(){
+  if(!isRinging||!audioCtx)return;
+  const o=audioCtx.createOscillator(),g=audioCtx.createGain(),t=audioCtx.currentTime;
+  o.type='sine';o.frequency.setValueAtTime(880,t);
+  g.gain.setValueAtTime(.5,t);g.gain.exponentialRampToValueAtTime(.01,t+.5);
+  o.connect(g);g.connect(audioCtx.destination);o.start();o.stop(t+.5);
+  if(navigator.vibrate)navigator.vibrate(300);
+}
+function triggerAlarm(){
+  isRinging=true;ensureAudio();
+  display.classList.add('alarm');stopBtn.style.display='inline-block';
+  statusEl.textContent="انتهى الوقت! قل 'توقف' لإسكات الجرس.";
+  beep();alarmInterval=setInterval(beep,800);
+}
+function stopAll(){
+  const wasRinging=isRinging;
+  clearInterval(tick);clearInterval(alarmInterval);
+  isRinging=false;endTime=0;
+  if(wasRinging&&wantListening)hardRestart();
+  display.classList.remove('alarm');stopBtn.style.display='none';
+  if(navigator.vibrate)navigator.vibrate(0);
+  render(0);
+}
+stopBtn.onclick=()=>{stopAll();statusEl.textContent='تم الإيقاف.';};
+
+/* ---------- الميكروفون المستمر ---------- */
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+let recognition=null, lastStartAt=0, lastEventAt=0;
+
+function setMicUI(on){
+  micBtn.textContent=on?'إيقاف الميكروفون':'تفعيل الميكروفون';
+  micBtn.classList.toggle('off',on);
+}
+async function lockScreen(){
+  try{
+    if('wakeLock' in navigator&&!wakeLock){
+      wakeLock=await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release',()=>wakeLock=null);
+    }
+  }catch(e){}
+}
+function unlockScreen(){try{wakeLock&&wakeLock.release();}catch(e){}wakeLock=null;}
+
+function handleResult(e){
+  restartDelay=300;
+  for(let i=e.resultIndex;i<e.results.length;i++){
+    const r=e.results[i],text=r[0].transcript.trim();
+    if(!text)continue;
+    transcriptEl.textContent=`سمعت: "${text}"`;
+    if(isStop(text)){
+      if(isActive()){stopAll();statusEl.textContent='تم الإيقاف.';}
+      continue;
+    }
+    if(!r.isFinal)continue;
+    const now=Date.now();
+    if(text===lastCmd.t&&now-lastCmd.time<1500)continue;
+    lastCmd={t:text,time:now};
+    const sec=parseTime(text);
+    if(sec>0)startTimer(sec);
+  }
+}
+
+// ننشئ كائن تعرف جديد عند كل إعادة تشغيل قوية، لأن الكائن القديم قد يعلق
+function createRecognition(){
+  const r=new SR();
+  r.lang='ar-EG';r.continuous=true;r.interimResults=true;r.maxAlternatives=1;
+  const live=()=>r===recognition;
+  r.onstart=()=>{
+    if(!live())return;
+    recognizing=true;lastEventAt=Date.now();setMicUI(true);
+    if(!isActive())statusEl.textContent='أنا أستمع إليك الآن...';
+  };
+  r.onaudiostart=r.onsoundstart=()=>{if(live())lastEventAt=Date.now();};
+  r.onend=()=>{
+    if(!live())return;
+    recognizing=false;setMicUI(false);
+    if(wantListening){
+      clearTimeout(restartTimer);
+      restartTimer=setTimeout(safeStart,restartDelay);
+    }
+  };
+  r.onerror=e=>{
+    if(!live())return;
+    if(e.error==='not-allowed'||e.error==='service-not-allowed'){
+      wantListening=false;localStorage.removeItem('micOn');unlockScreen();setMicUI(false);
+      statusEl.textContent='الميكروفون غير مسموح. اسمح به من إعدادات الموقع ثم اضغط الزر.';
+    }else if(e.error==='network'){
+      restartDelay=2000;statusEl.textContent='لا يوجد اتصال بالإنترنت (التعرف الصوتي يحتاجه)...';
+    }else if(e.error==='audio-capture'){
+      restartDelay=1000;statusEl.textContent='الميكروفون مشغول، جارٍ إعادة المحاولة...';
+    }
+  };
+  r.onresult=e=>{if(!live())return;lastEventAt=Date.now();handleResult(e);};
+  return r;
+}
+
+function safeStart(){
+  if(!SR||!wantListening||recognizing)return;
+  if(!recognition)recognition=createRecognition();
+  try{lastStartAt=Date.now();recognition.start();}
+  catch(e){hardRestart();}
+}
+// إعادة تشغيل قوية: التخلص من الكائن القديم وبدء كائن جديد
+function hardRestart(){
+  clearTimeout(restartTimer);
+  const old=recognition;recognition=null;recognizing=false;
+  if(old){old.onstart=old.onend=old.onerror=old.onresult=old.onaudiostart=old.onsoundstart=null;try{old.abort();}catch(e){}}
+  restartTimer=setTimeout(safeStart,500);
+}
+// حارس: يكتشف تعليق الميكروفون ويصلحه تلقائياً
+setInterval(()=>{
+  if(!wantListening)return;
+  const now=Date.now();
+  if(!recognizing&&now-lastStartAt>3000)hardRestart();            // لم يبدأ أو توقف
+  else if(isRinging&&now-lastEventAt>8000)hardRestart();          // علق أثناء الجرس
+},3000);
+
+if(!SR){
+  statusEl.textContent='متصفحك لا يدعم التعرف على الصوت. استخدم Google Chrome.';
+  micBtn.disabled=true;
+}else{
+  micBtn.onclick=()=>{
+    ensureAudio();
+    if(wantListening&&recognizing){
+      wantListening=false;localStorage.setItem('micOn','0');
+      clearTimeout(restartTimer);
+      try{recognition.stop();}catch(e){}
+      unlockScreen();setMicUI(false);statusEl.textContent='الميكروفون متوقف.';
+    }else{
+      wantListening=true;localStorage.setItem('micOn','1');
+      restartDelay=300;hardRestart();lockScreen();
+    }
+  };
+  addEventListener('pointerdown',()=>{ensureAudio();if(wantListening){if(!recognizing)safeStart();lockScreen();}},{passive:true});
+  document.addEventListener('visibilitychange',()=>{
+    if(document.visibilityState==='visible'&&wantListening){lockScreen();hardRestart();}
+  });
+  if(localStorage.getItem('micOn')==='1'){wantListening=true;safeStart();lockScreen();}
+}
+
+/* ---------- تثبيت التطبيق ---------- */
+let deferredPrompt=null;
+addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredPrompt=e;installBtn.hidden=false;});
+installBtn.onclick=async()=>{
+  if(!deferredPrompt)return;
+  deferredPrompt.prompt();await deferredPrompt.userChoice;
+  deferredPrompt=null;installBtn.hidden=true;
+};
+addEventListener('appinstalled',()=>{installBtn.hidden=true;});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+</body>
+</html>
